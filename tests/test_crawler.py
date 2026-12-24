@@ -260,6 +260,30 @@ class CrawlerTest(unittest.TestCase):
         self.assertEqual(report.requests, 4 * 5)
         self.assertEqual(self.city().contacts, 0)
 
+    def test_the_rate_grows_back_while_no_block_returns(self):
+        client = FakeClient(self.hotels, lambda n: TripBlockedError(432, "whaleguard", "t") if n == 2 else None)
+        report = crawl(client, self.store, recover_after_s=0.0)
+        self.assertEqual(report.reason, StopReason.COMPLETE)
+        self.assertEqual(client.rates, [150, 188, 235, 294, 300])  # and no further than where it started
+        self.assertEqual(client.hours, [750, 938, 1173, 1467, 1500])
+
+        client = FakeClient(self.hotels, lambda n: TripBlockedError(432, "whaleguard", "t") if n == 2 else None)
+        crawl(client, HotelStore(":memory:"), recover_after_s=600.0)
+        self.assertEqual(client.rates, [150])  # not before the time is up
+
+    def test_a_refusal_without_a_pause_puts_the_recovery_off_too(self):
+        client = FakeClient(self.hotels)
+        client.identity_count = 2
+        crawler = HotelCrawler(client, config=CrawlConfig(recover_after_s=600.0))
+
+        async def refuse():
+            crawler._full_rate, crawler._recover_at = (300, 1500), 0.0  # slowed down, and due to recover
+            crawler._blocked(TripBlockedError(432, "whaleguard", "t"), crawler._round)
+            crawler._speed_up()
+
+        asyncio.run(refuse())
+        self.assertEqual(client.rates, [])
+
     def test_with_more_identities_a_block_moves_on_to_the_next_before_pausing(self):
         client = FakeClient(self.hotels, lambda n: TripBlockedError(432, "whaleguard blockId: t", "t"))
         client.identity_count = 3

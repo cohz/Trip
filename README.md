@@ -90,7 +90,9 @@ reads in memory only and prints every hotel as it comes, its contact right below
 4. **Blocks are waited out.** A refused request is retried as the next fingerprint or proxy at once. Only
    when every identity has been refused in turn does the run pause, doubling from `block_pause_s`,
    capped and jittered; the requests that were in flight when the block showed count as one block.
-   After it the run goes on at half its budgets.
+   After it the run goes on at half its budgets, and takes a quarter more every ten minutes without a
+   block (`recover_after_s`) until it is back where it started. `example.py --max-blocks` sets how long
+   it holds out: about an hour by default.
 5. **Two sites serve the detail page.** `www.trip.com` and `hotels.ctrip.com` hold the same hotel page,
    and the WAF counts each on its own: on 2026-12-24, with `www.trip.com` answering 432, the same hotel
    answered 200 on `hotels.ctrip.com`. Detail requests take the sites in turn, and a refused one is

@@ -13,6 +13,7 @@ import asyncio
 import random
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
+from math import ceil
 from typing import TypeVar
 
 from . import params
@@ -29,6 +30,8 @@ MAX_BACKOFF_S = 300.0  # a block lasted roughly three minutes; the pause must re
 BACKOFF_JITTER = 0.25  # +/- this fraction of random spread
 BLOCK_PAUSE_S = 120.0  # first pause after a blocked request: two minutes, then four, then five each
 BLOCK_RATE_FACTOR = 0.5  # a run that was blocked goes on at this share of its rate, ...
+RECOVER_AFTER_S = 600.0  # ten minutes without a block earn some of the rate back, ...
+RECOVER_FACTOR = 1.25  # ... this much a time, never above what the client started with
 MIN_REQUESTS_PER_MINUTE = 30  # ... but not below this
 MIN_REQUESTS_PER_HOUR = 120
 FLUSH_EVERY = 25  # hotels kept in memory before they are written: about a page, so the progress line keeps up
@@ -51,6 +54,7 @@ class CrawlConfig:
     backoff_s: float = 2.0
     block_pause_s: float = BLOCK_PAUSE_S
     max_blocks_in_a_row: int = 5
+    recover_after_s: float = RECOVER_AFTER_S
     max_failures_in_a_row: int = 10
     min_requests_per_minute: int = MIN_REQUESTS_PER_MINUTE
     min_requests_per_hour: int = MIN_REQUESTS_PER_HOUR
@@ -89,6 +93,8 @@ class CrawlerEvents:
 
     def on_retry(self, error: TripError, wait_s: float) -> None: ...
 
+    def on_recover(self, per_minute: int, per_hour: int) -> None: ...
+
 
 class CrawlStopped(TripError):
     """Raised by :meth:`HotelCrawler.send` once the crawl is over: blocked for good, or out of requests."""
@@ -102,7 +108,8 @@ class HotelCrawler:
     """Runs the crawl stored in ``store``; call again to resume it.
 
     When the WAF blocks requests, all work pauses with growing delays and the run
-    continues more slowly; it stops if that does not help. A pipeline of your own
+    continues more slowly, speeding up again step by step while no block returns; it
+    stops if that does not help. A pipeline of your own
     gets the same by sending every request through :meth:`send`.
     """
 
@@ -120,6 +127,9 @@ class HotelCrawler:
         self._has_store = store is not None
         self._config = config or CrawlConfig()
         self._events = events or CrawlerEvents()
+        # Kept from one stage to the next, as the client keeps the rate it was slowed down to
+        self._full_rate: tuple[int, int] | None = None  # a minute and an hour, before the first block
+        self._recover_at = 0.0
         self._reset()
 
     def _reset(self) -> None:
@@ -258,6 +268,7 @@ class HotelCrawler:
                 await asyncio.sleep(wait)
             else:
                 self._blocks = 0
+                self._speed_up()
                 return result
 
     def _blocked(self, error: TripBlockedError, released_in: int) -> None:
@@ -267,6 +278,7 @@ class HotelCrawler:
             return  # it went out before the pause it ran into was set: the same block, not a further one
         self._round += 1
         self._blocks += 1
+        self._recover_at = loop.time() + self._config.recover_after_s  # any refusal restarts the wait
         identities = self._client.identity_count
         if self._blocks % identities:
             # The next request goes out as the next fingerprint or proxy: no pause for that one.
@@ -277,6 +289,7 @@ class HotelCrawler:
             self._slow_down()  # once a block, not once a refused request
         pause = backoff_delay(self._config.block_pause_s, cycles - 1)
         self._resume_at = max(self._resume_at, loop.time() + pause)
+        self._recover_at = self._resume_at + self._config.recover_after_s
         stopping = cycles >= self._config.max_blocks_in_a_row
         if stopping:
             self._stop = StopReason.BLOCKED
@@ -285,12 +298,30 @@ class HotelCrawler:
     def _slow_down(self) -> None:
         """A block means the budget was above what the WAF takes from this IP now."""
         client = self._client
+        if self._full_rate is None:
+            self._full_rate = client.requests_per_minute, client.requests_per_hour
         minute = max(int(client.requests_per_minute * BLOCK_RATE_FACTOR),
                      self._config.min_requests_per_minute)
         hour = max(int(client.requests_per_hour * BLOCK_RATE_FACTOR), self._config.min_requests_per_hour)
         if minute < client.requests_per_minute or hour < client.requests_per_hour:
             client.set_requests_per_minute(minute)
             client.set_requests_per_hour(hour)
+
+    def _speed_up(self) -> None:
+        """Undo a slow-down one step at a time, each after a stretch without a block."""
+        now = asyncio.get_running_loop().time()
+        if self._full_rate is None or now < self._recover_at:
+            return
+        client = self._client
+        full_minute, full_hour = self._full_rate
+        minute = min(ceil(client.requests_per_minute * RECOVER_FACTOR), full_minute)
+        hour = min(ceil(client.requests_per_hour * RECOVER_FACTOR), full_hour)
+        client.set_requests_per_minute(minute)
+        client.set_requests_per_hour(hour)
+        self._recover_at = now + self._config.recover_after_s
+        if (minute, hour) == self._full_rate:
+            self._full_rate = None
+        self._events.on_recover(minute, hour)
 
     def _count_failure(self) -> None:
         self._any_failed = True
