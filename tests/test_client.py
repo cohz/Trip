@@ -20,6 +20,7 @@ from trip import (
     contact,
     find_destination,
     hotels,
+    params,
 )
 
 SEARCH = "/restapi/soa2/18416/getTripGlobalHotelSearch"
@@ -55,13 +56,23 @@ class FakeSession:
         self.page_cap = page_cap
         self.block_at = set(block_at)  # call numbers answered with a block
         self.status_for: dict[str, int] = {}  # url suffix -> status for every call to it
+        self.status_for_host: dict[str, int] = {}  # url part -> status for every call to it
+        self.urls: list[str] = []
         self.calls = 0
         self.page_sizes: list[int] = []
         self.heads: list[dict] = []
+        self.impersonates: list[object] = []
+        self.proxies: list[object] = []
 
     async def request(self, method: str, url: str, **kwargs: object) -> FakeResponse:
         self.calls += 1
+        self.impersonates.append(kwargs.get("impersonate"))
+        self.proxies.append(kwargs.get("proxy"))
         url = str(url)
+        self.urls.append(url)
+        for part, status in self.status_for_host.items():
+            if part in url:
+                return FakeResponse(status, "whaleguard blockId: host-1" if status == 432 else REFUSED)
         for suffix, status in self.status_for.items():
             if url.endswith(suffix):
                 return FakeResponse(status, "upstream trouble" if status >= 500 else REFUSED)
@@ -251,6 +262,57 @@ class ClientTest(unittest.TestCase):
 
         run(held_detail_then_list())
         self.assertEqual(client.request_count, 4)
+
+    def test_each_request_goes_out_as_the_next_fingerprint(self):
+        self.session.impersonates.clear()
+        client = make_client(self.session, fingerprints=("chrome", "safari"))
+        for _ in range(3):
+            run(client.find_destination("Seoul"))
+        self.assertEqual(self.session.impersonates, ["chrome", "safari", "chrome"])
+        self.assertEqual(client.identity_count, 2)
+
+    def test_proxies_are_rotated_too(self):
+        self.session.proxies.clear()
+        client = make_client(self.session, fingerprints=("chrome",), proxies=("http://a:1", "http://b:2"))
+        for _ in range(3):
+            run(client.find_destination("Seoul"))
+        self.assertEqual(self.session.proxies, ["http://a:1", "http://b:2", "http://a:1"])
+        self.assertEqual(client.identity_count, 2)  # one profile, two proxies
+
+    def test_by_default_the_fingerprints_rotate(self):
+        session = FakeSession(self.hotels)
+        client = make_client(session)
+        profiles = list(params.IMPERSONATE_PROFILES)
+        for _ in range(len(profiles) + 1):
+            run(client.find_destination("Seoul"))
+        self.assertEqual(session.impersonates, profiles + profiles[:1])
+
+    def test_detail_sites_are_taken_in_turn(self):
+        self.session.urls.clear()
+        client = make_client(self.session, fingerprints=("chrome",))
+        for _ in range(3):
+            run(client.contact(1000))
+        detail_urls = [url for url in self.session.urls if DETAIL in url]
+        self.assertEqual(detail_urls, [
+            "https://www.trip.com/hotels/detail/", "https://hotels.ctrip.com/hotels/detail/",
+            "https://www.trip.com/hotels/detail/",
+        ])
+
+    def test_a_refused_detail_site_hands_the_request_to_the_next(self):
+        self.session.urls.clear()
+        self.session.status_for_host = {"www.trip.com/hotels/detail": 432}
+        client = make_client(self.session, fingerprints=("chrome",))
+        found = run(client.contact(1000))
+        self.assertEqual(found.email, "stay@example.com")  # type: ignore[union-attr]
+        self.assertEqual([url for url in self.session.urls if DETAIL in url],
+                         ["https://www.trip.com/hotels/detail/", "https://hotels.ctrip.com/hotels/detail/"])
+
+    def test_when_every_detail_site_refuses_the_block_is_raised(self):
+        self.session.status_for_host = {"trip.com/hotels/detail": 432}
+        client = make_client(self.session, fingerprints=("chrome",))
+        with self.assertRaises(TripBlockedError) as caught:
+            run(client.contact(1000))
+        self.assertEqual((caught.exception.status, caught.exception.block_id), (432, "host-1"))
 
     def test_the_budget_reaches_every_endpoint(self):
         self.assertEqual(self.client.requests_per_minute, 100000)

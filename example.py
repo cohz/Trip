@@ -11,11 +11,12 @@ Run::
 Contacts are read while the list is still coming in, and printed in list order.
 Nothing is cut at the source: the list is read to its last page, and only
 ``--contacts`` takes fewer of it. Every request goes through a ``HotelCrawler``,
-so a block from the WAF is waited out and the run goes on at half the rate. The
-pages are paced to 300 a minute and 1,500 an hour, as the WAF counts: a city of
-2,400 takes about an hour and three quarters. What is read stays in memory;
-``python -m trip`` does the same into one SQLite file, resumes after a stop and
-lists a city more than once.
+so a block from the WAF is waited out and the run goes on at half the rate, and
+every request goes out as the next of five TLS fingerprints (``--proxy`` adds
+proxies to rotate through, one a request). The pages are paced to 300 a minute
+and 1,500 an hour, as the WAF counts: a city of 2,400 takes about an hour and
+three quarters. What is read stays in memory; ``python -m trip`` does the same
+into one SQLite file, resumes after a stop and lists a city more than once.
 """
 
 from __future__ import annotations
@@ -98,9 +99,12 @@ class Printer(trip.CrawlerEvents):
         if stopping:
             self._print(f"   🚫 the WAF still refuses every request (HTTP {error.status}{block_id}): "
                         "stopping here, run it again later")
-        else:
+        elif pause_s > 0:
             self._print(f"   🚫 the WAF refused a request (HTTP {error.status}{block_id}): "
                         f"⏸️  pausing {pause_s:.0f} s, then on at half the rate")
+        else:
+            self._print(f"   🚫 the WAF refused a request (HTTP {error.status}{block_id}): "
+                        "🎭 the next request goes out as the next fingerprint or proxy")
 
     def on_retry(self, error: trip.TripError, wait_s: float) -> None:
         self._print(f"   🔄 {str(error)[:160]}; again in {wait_s:.0f} s")
@@ -131,6 +135,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         metavar="N",
                         help="per endpoint over an hour: the minute's requests go at once, the rest one by "
                              "one; the WAF blocked a larger count (default: %(default)s)")
+    parser.add_argument("--proxy", action="append", metavar="URL",
+                        help="proxy to rotate through, one a request, e.g. http://user:pass@host:port "
+                             "(repeatable; default: none)")
     args = parser.parse_args(argv)
     if args.contacts is not None and args.contacts < 0:
         parser.error("--contacts must be >= 0")
@@ -200,7 +207,8 @@ async def run(args: argparse.Namespace, stream: TextIO) -> tuple[int, list[dict[
     out = Printer(stream)
     started = time.monotonic()
     async with trip.AsyncTripClient(
-        requests_per_minute=args.requests_per_minute, requests_per_hour=args.requests_per_hour
+        requests_per_minute=args.requests_per_minute, requests_per_hour=args.requests_per_hour,
+        proxies=args.proxy,
     ) as client:
         city = await client.find_destination(args.city)
         out.city(args.city, city)

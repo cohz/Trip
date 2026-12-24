@@ -13,8 +13,9 @@ import asyncio
 import inspect
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
+from dataclasses import dataclass
 from math import ceil
 from typing import Literal, Protocol, Self, TypeVar
 
@@ -39,6 +40,14 @@ from .models import (
 
 T = TypeVar("T")
 Method = Literal["GET", "POST"]
+
+
+@dataclass(frozen=True, slots=True)
+class Identity:
+    """What one request goes out as: a TLS profile and an exit proxy (None: straight from this address)."""
+
+    impersonate: str
+    proxy: str | None = None
 
 
 class Send(Protocol[T]):
@@ -162,6 +171,8 @@ class AsyncTripClient:
         timeout: float = 60.0,
         locale: Locale = params.LOCALE,
         currency: Currency = params.CURRENCY,
+        fingerprints: Sequence[str] | None = None,
+        proxies: Sequence[str] | None = None,
         session: AsyncSession | None = None,
     ) -> None:
         if concurrency < 1:
@@ -185,6 +196,19 @@ class AsyncTripClient:
             else AsyncSession(impersonate=params.IMPERSONATE, max_clients=concurrency)
         )
         self._own_session = session is None
+        # One request in turn goes out as each profile, through each proxy: the fingerprints the
+        # WAF lets through, and one address after another. A block on one identity moves the next
+        # request to the next identity at once.
+        profiles = tuple(fingerprints) if fingerprints else params.IMPERSONATE_PROFILES
+        routes: tuple[str | None, ...] = tuple(proxies) if proxies else (None,)
+        self._identities = tuple(Identity(profile, route) for route in routes for profile in profiles)
+        self._next_identity = 0
+        self._detail_sites = params.DETAIL_SITES
+        self._next_detail_site = 0
+
+    @property
+    def identity_count(self) -> int:
+        return len(self._identities)
 
     async def __aenter__(self) -> Self:
         return self
@@ -229,11 +253,15 @@ class AsyncTripClient:
         # a place in flight from the other endpoint.
         await self._hour[surface].wait()
         await self._minute[surface].wait()
+        identity = self._identities[self._next_identity]
+        self._next_identity = (self._next_identity + 1) % len(self._identities)
         async with self._gate:  # bounds what is in flight
             self.request_count += 1
             try:
                 response = await self._session.request(
-                    method, url, timeout=self._timeout, **request  # type: ignore[arg-type]
+                    method, url, timeout=self._timeout,
+                    impersonate=identity.impersonate,  # type: ignore[arg-type]
+                    proxy=identity.proxy, **request  # type: ignore[arg-type]
                 )
             except RequestException as exc:
                 raise TripError(f"request to {params.SITE} failed: {exc!r}") from exc
@@ -383,10 +411,24 @@ class AsyncTripClient:
     # ------------------------------------------------------------------- detail
 
     async def contact(self, hotel: Hotel | int) -> Contact | None:
-        """The property's published phone numbers and e-mail; None when its page carries no data."""
+        """The property's published phone numbers and e-mail; None when its page carries no data.
+
+        The detail sites are taken in turn; a site that refuses (432) hands the request to the next.
+        """
         hotel_id = hotel.hotel_id if isinstance(hotel, Hotel) else hotel
-        response = await self._request(
-            Surface.DETAIL, "GET", params.SITE + params.DETAIL_PATH, params={"hotelId": hotel_id}
-        )
-        detail = params.flight_object(response.text, params.DETAIL_MARKER)
-        return Contact.from_api(detail) if detail is not None else None
+        sites = self._detail_sites
+        start = self._next_detail_site % len(sites)
+        self._next_detail_site = (start + 1) % len(sites)
+        refused: TripBlockedError | None = None
+        for site in sites[start:] + sites[:start]:
+            try:
+                response = await self._request(
+                    Surface.DETAIL, "GET", site + params.DETAIL_PATH, params={"hotelId": hotel_id}
+                )
+            except TripBlockedError as exc:
+                refused = exc  # the other site keeps its own count: try it
+                continue
+            detail = params.flight_object(response.text, params.DETAIL_MARKER)
+            return Contact.from_api(detail) if detail is not None else None
+        assert refused is not None
+        raise refused

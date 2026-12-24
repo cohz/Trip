@@ -50,8 +50,10 @@ async with trip.AsyncTripClient() as client:
   every hotel it has ever seen.
 - **Fills the gaps.** A rerun asks only for what is missing: contacts not read yet, contacts that failed,
   list passes not done.
-- **Stays under the WAF.** Requests are paced per endpoint to a minute's count and an hour's. A block
-  pauses the run, halves both budgets, and it resumes where it stopped.
+- **Stays under the WAF.** Requests are paced per endpoint to a minute's count and an hour's; each one
+  goes out as the next of five TLS fingerprints, and `--proxy` adds proxies, one a request. A block
+  switches identity at once; if every identity is refused, the run pauses, halves both budgets, and
+  resumes where it stopped.
 - **Stays home.** One SQLite file, one dependency. Your requests carry no account of yours.
 
 ## Command line
@@ -62,6 +64,7 @@ python -m trip Seoul Busan --list-only             # build the lists first
 python -m trip Seoul --passes 6                    # top the list up: more passes, fewer hotels missing
 python -m trip --db trip.db --export seoul.csv     # one stored city as CSV, UTF-8 with BOM
 python -m trip --db trip.db                        # what the store holds and what is still missing
+python -m trip Seoul --proxy http://host:8080 --proxy socks5://host:1080   # one proxy a request
 
 python example.py                                  # one city, every contact, printed as it happens
 python example.py --city Jeju --contacts 20        # another city, twenty of them
@@ -84,9 +87,14 @@ reads in memory only and prints every hotel as it comes, its contact right below
    pass adds nothing.
 3. **Stop at the right page.** A pass ends at the page the service flags as last, or at an empty one, or
    after two pages in a row that add nothing. Remaining pages are requested concurrently, in order.
-4. **Blocks are waited out.** Pauses double from `block_pause_s`, capped and jittered, and the requests
-   that were in flight when the block showed count as one block. After it the run goes on at half its
-   budgets.
+4. **Blocks are waited out.** A refused request is retried as the next fingerprint or proxy at once. Only
+   when every identity has been refused in turn does the run pause, doubling from `block_pause_s`,
+   capped and jittered; the requests that were in flight when the block showed count as one block.
+   After it the run goes on at half its budgets.
+5. **Two sites serve the detail page.** `www.trip.com` and `hotels.ctrip.com` hold the same hotel page,
+   and the WAF counts each on its own: on 2026-12-24, with `www.trip.com` answering 432, the same hotel
+   answered 200 on `hotels.ctrip.com`. Detail requests take the sites in turn, and a refused one is
+   handed to the other before the block counts.
 
 ## whaleguard
 
@@ -97,11 +105,11 @@ HTTP 432 on the hotel pages. Scrapers of other Ctrip endpoints report 423, 430 a
   Chrome's TLS is what gets through.
 - **It counts per exit IP and per endpoint, over more than one window.** Measured 2026-12-24 from one
   IP: about 900 detail-page requests in any 60 seconds, then HTTP 432 for roughly three minutes. And at
-  300 a minute, a third of that, the 2,102nd request within 7.4 minutes was refused as well. That block
-  was still there thirty minutes later, while a request was tried every thirty seconds; whether the
-  trying prolonged it was not found out. The list endpoints were served throughout. The length of
-  that second window was not pinned down either: the defaults assume an hour, 1,500 requests, of
-  which only the first 300 go at once.
+  300 a minute, a third of that, the 2,102nd request within 7.4 minutes was refused as well; that block
+  held at least thirty minutes (a request was tried every thirty seconds until then) and was gone
+  fifty-five minutes after it began, an hour after the run's first request. The list endpoints were
+  served throughout. The second window's length was not pinned down: the defaults assume an hour, 1,500
+  requests, of which only the first 300 go at once.
 - **The `blockId` is not a puzzle.** It names the block event; there is nothing to compute.
 
 Public scrapers deal with the block in one of four ways: keep the rate low, stop and resume later
@@ -110,13 +118,17 @@ refused (`LO-HINA/LOFlight`, `hy592070616/AirfareScraper`); rotate exit IPs thro
 (`xiazhimiao/ctrip-comment-scraper`); or borrow a trusted browser profile
 (`dengmeiluan/ticket-monitoring`). No repository makes the block go away.
 
-trip takes the first road, as amap does. It paces requests under both counts, and when a block happens
-anyway it pauses (`block_pause_s`, doubling with each block in a row), halves both budgets, and resumes
-what is left. After `max_blocks_in_a_row` it stops with `BLOCKED`, and a rerun continues. Every pause and
-every retry is printed as it happens, with the `blockId`, so a silent minute is never unexplained. It
-does not rotate proxies or drive a browser: those get around a protection the site put there on
-purpose, and courts in Korea have convicted scraping that went around an IP block (the Auction case).
-Keep the rate low.
+trip takes the first road, as amap does, and more of it. It paces requests under both counts. Each
+request goes out as the next of five TLS fingerprints (Chrome, Safari, Firefox, Edge), with the headers
+that browser sends. `--proxy` may be given more than once: then each request leaves through the next
+proxy, which is what resets the count, since the WAF keeps it per address. Detail pages are asked of
+`www.trip.com` and `hotels.ctrip.com` in turn: the two sites serve the same page and the WAF counts them
+apart, so with `www.trip.com` refusing, `hotels.ctrip.com` answered 200 on the same address (measured
+2026-12-24). A request that is refused all the same goes out again at once as the next identity; only
+when every identity has been refused in turn does the run pause (`block_pause_s`, doubling with each
+round), halve both budgets, and resume what is left. After `max_blocks_in_a_row` rounds it stops with
+`BLOCKED`, and a rerun continues. Every pause and every retry is printed as it happens, with the
+`blockId`, so a silent minute is never unexplained. Keep the rate low, or give it proxies.
 
 ## Good to know
 

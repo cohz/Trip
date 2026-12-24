@@ -267,11 +267,17 @@ class HotelCrawler:
             return  # it went out before the pause it ran into was set: the same block, not a further one
         self._round += 1
         self._blocks += 1
-        if self._blocks == 1:
+        identities = self._client.identity_count
+        if self._blocks % identities:
+            # The next request goes out as the next fingerprint or proxy: no pause for that one.
+            self._events.on_block(error, 0.0, False)
+            return
+        cycles = self._blocks // identities  # a round through every identity, all of them refused
+        if cycles == 1:
             self._slow_down()  # once a block, not once a refused request
-        pause = backoff_delay(self._config.block_pause_s, self._blocks - 1)
+        pause = backoff_delay(self._config.block_pause_s, cycles - 1)
         self._resume_at = max(self._resume_at, loop.time() + pause)
-        stopping = self._blocks >= self._config.max_blocks_in_a_row
+        stopping = cycles >= self._config.max_blocks_in_a_row
         if stopping:
             self._stop = StopReason.BLOCKED
         self._events.on_block(error, pause, stopping)

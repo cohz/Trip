@@ -43,6 +43,7 @@ class FakeClient:
     """
 
     concurrency = 4
+    identity_count = 1  # fingerprints and proxies the client rotates through; one here
 
     def __init__(self, hotels, fault=None, seed=1):
         self.hotels = hotels  # id -> name
@@ -258,6 +259,20 @@ class CrawlerTest(unittest.TestCase):
         self.assertEqual(len(events.blocks), 5)  # the four in flight count as one block, five times over
         self.assertEqual(report.requests, 4 * 5)
         self.assertEqual(self.city().contacts, 0)
+
+    def test_with_more_identities_a_block_moves_on_to_the_next_before_pausing(self):
+        client = FakeClient(self.hotels, lambda n: TripBlockedError(432, "whaleguard blockId: t", "t"))
+        client.identity_count = 3
+        events = Recorder()
+        report = crawl(client, self.store, events=events)
+        self.assertEqual((report.reason, report.requests, client.calls), (StopReason.BLOCKED, 15, 15))
+        pauses = [pause for _, pause, _ in events.blocks]
+        self.assertEqual(pauses[:2], [0.0, 0.0])  # the next fingerprint or proxy, at once
+        self.assertGreater(pauses[2], 0)  # all three refused: now the pause
+        self.assertGreater(pauses[5], pauses[2])  # and it grows with each round after that
+        self.assertGreater(pauses[8], pauses[5])
+        self.assertEqual([stopping for _, _, stopping in events.blocks], [False] * 14 + [True])
+        self.assertEqual((client.rates, client.hours), ([150], [750]))  # slowed down once
 
     def test_a_block_that_lifts_and_a_retry_are_reported_too(self):
         fault = lambda n: TripBlockedError(432, "whaleguard blockId: t", "t") if n <= 2 else None

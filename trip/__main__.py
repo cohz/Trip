@@ -58,6 +58,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         default=params.LOCALE, help="language of the hotel names (default: %(default)s)")
     parser.add_argument("--currency", type=_currency, choices=[c.value for c in Currency],
                         default=params.CURRENCY, help="default: %(default)s")
+    parser.add_argument("--fingerprint", action="append", metavar="NAME",
+                        help="TLS fingerprint to rotate through, one a request (repeatable; default: "
+                             f"{', '.join(params.IMPERSONATE_PROFILES)})")
+    parser.add_argument("--proxy", action="append", metavar="URL",
+                        help="proxy to rotate through, one a request, e.g. http://user:pass@host:port "
+                             "(repeatable; default: none)")
     return parser.parse_args(argv)
 
 
@@ -77,8 +83,10 @@ class _Reporter(CrawlerEvents):
         block = f"whaleguard block (HTTP {error.status}{block_id})"
         if stopping:
             self._print("trip", f"{block}: stopping here, rerun to resume")
-        else:
+        elif pause_s > 0:
             self._print("trip", f"{block}: pausing {pause_s:.0f} s, then on at half the rate")
+        else:
+            self._print("trip", f"{block}: the next request goes out as the next fingerprint or proxy")
 
     def on_retry(self, error: TripError, wait_s: float) -> None:
         self._print("trip", f"{error}; again in {wait_s:.0f} s")
@@ -127,6 +135,7 @@ async def run(args: argparse.Namespace, stream: TextIO = sys.stderr) -> int:
     client = AsyncTripClient(
         concurrency=args.concurrency, requests_per_minute=args.requests_per_minute,
         requests_per_hour=args.requests_per_hour, locale=args.locale, currency=args.currency,
+        fingerprints=args.fingerprint, proxies=args.proxy,
     )
     with HotelStore(args.db) as store:
         if args.export:

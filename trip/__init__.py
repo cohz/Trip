@@ -8,6 +8,7 @@ What it does:
 * list a city over several passes and keep every hotel: :class:`HotelCrawler`
 * follow a crawl as it goes, and print what it finds: :class:`CrawlerEvents`
 * let a pipeline of your own wait out the WAF's blocks: :meth:`HotelCrawler.send`
+* send each request as the next fingerprint or proxy: :class:`Identity`, ``fingerprints``, ``proxies``
 * fill in what is missing, resumably, in one SQLite file: ``python -m trip``
 
 Example::
@@ -20,7 +21,7 @@ Example::
 """
 
 from . import params
-from .aio import AsyncTripClient, RateLimiter, TokenBucket
+from .aio import AsyncTripClient, Identity, RateLimiter, TokenBucket
 from .client import contact, find_destination, hotels
 from .crawler import (
     CrawlConfig,
@@ -61,6 +62,7 @@ __all__ = [
     "HotelCrawler",
     "HotelPage",
     "HotelStore",
+    "Identity",
     "Locale",
     "Outcome",
     "RateLimiter",

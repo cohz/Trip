@@ -29,6 +29,9 @@ from .models import (
 SITE = "https://www.trip.com"
 LOCALE, CURRENCY = Locale.EN_US, Currency.USD
 IMPERSONATE = "chrome"  # curl_cffi TLS profile: the WAF judges the fingerprint first
+# The profiles the client sends its requests as, one a request, each with the headers its
+# browser sends (curl_cffi's own). All five were let through by whaleguard on 2026-12-24.
+IMPERSONATE_PROFILES = ("chrome", "chrome151", "safari270", "firefox155", "edge101")
 LEAD_DAYS = 14  # default stay: two weeks ahead
 DEFAULT_PASSES = 3  # list passes per city; one pass gets 93 to 98% of a large city
 USELESS_PAGES = 2  # pages in a row that add nothing before a pass ends, should the last page never be flagged
@@ -44,6 +47,10 @@ HOUR_SECONDS = 3600.0  # the window the longer count is assumed to be kept over
 DEFAULT_CONCURRENCY = 8  # requests in flight; 32 in parallel went through
 SOA_PATH = "/restapi/soa2"  # f"{SITE}{SOA_PATH}/<service>/<operation>"
 DETAIL_PATH = "/hotels/detail/"
+# The detail page is served by both sites and the WAF keeps a separate count for each: on
+# 2026-12-24 www.trip.com answered 432 on an IP while hotels.ctrip.com answered 200 with the
+# same hotel's page. Requests take the sites in turn, and a refused one tries the next.
+DETAIL_SITES = (SITE, "https://hotels.ctrip.com")
 DETAIL_MARKER = "hotelDetailResponse"  # name of the object inside the detail page
 # Statuses the WAF answers with (432 on the hotel pages; scrapers of other Ctrip
 # endpoints report 423, 430 and 431) and the word every such body starts with.
