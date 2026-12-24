@@ -6,6 +6,8 @@ What it does:
 * read a property's published phone numbers and e-mail: :meth:`AsyncTripClient.contact`
 * the same calls, synchronous: :func:`hotels`, :func:`contact`
 * list a city over several passes and keep every hotel: :class:`HotelCrawler`
+* follow a crawl as it goes, and print what it finds: :class:`CrawlerEvents`
+* let a pipeline of your own wait out the WAF's blocks: :meth:`HotelCrawler.send`
 * fill in what is missing, resumably, in one SQLite file: ``python -m trip``
 
 Example::
@@ -18,9 +20,16 @@ Example::
 """
 
 from . import params
-from .aio import AsyncTripClient, RateLimiter
+from .aio import AsyncTripClient, RateLimiter, TokenBucket
 from .client import contact, find_destination, hotels
-from .crawler import CrawlConfig, CrawlReport, HotelCrawler, backoff_delay
+from .crawler import (
+    CrawlConfig,
+    CrawlerEvents,
+    CrawlReport,
+    CrawlStopped,
+    HotelCrawler,
+    backoff_delay,
+)
 from .errors import TripBlockedError, TripError, TripRejectedError
 from .models import (
     CityStats,
@@ -44,6 +53,8 @@ __all__ = [
     "Contact",
     "CrawlConfig",
     "CrawlReport",
+    "CrawlStopped",
+    "CrawlerEvents",
     "Currency",
     "Destination",
     "Hotel",
@@ -55,6 +66,7 @@ __all__ = [
     "RateLimiter",
     "Stay",
     "StopReason",
+    "TokenBucket",
     "TripBlockedError",
     "TripError",
     "TripRejectedError",

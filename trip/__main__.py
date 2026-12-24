@@ -6,14 +6,13 @@ import argparse
 import asyncio
 import sys
 import time
-from collections.abc import Callable
 from datetime import date, timedelta
 from typing import TextIO
 
 from . import params
 from .aio import AsyncTripClient
-from .crawler import CrawlConfig, CrawlReport, HotelCrawler
-from .errors import TripError
+from .crawler import CrawlConfig, CrawlerEvents, CrawlReport, HotelCrawler
+from .errors import TripBlockedError, TripError
 from .models import CityStats, Currency, Locale, Stay, StopReason
 from .store import HotelStore
 
@@ -50,8 +49,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--concurrency", type=int, default=params.DEFAULT_CONCURRENCY,
                         help="requests in flight (default: %(default)s)")
     parser.add_argument("--requests-per-minute", type=int, default=params.DEFAULT_REQUESTS_PER_MINUTE,
+                        metavar="N", help="per endpoint over a minute (default: %(default)s)")
+    parser.add_argument("--requests-per-hour", type=int, default=params.DEFAULT_REQUESTS_PER_HOUR,
                         metavar="N",
-                        help="per endpoint; the detail page got blocked at about 900 (default: %(default)s)")
+                        help="per endpoint over an hour: the minute's requests go at once, the rest one by one; "
+                             "the WAF blocked a larger count (default: %(default)s)")
     parser.add_argument("--locale", type=_locale, choices=[l.value for l in Locale],
                         default=params.LOCALE, help="language of the hotel names (default: %(default)s)")
     parser.add_argument("--currency", type=_currency, choices=[c.value for c in Currency],
@@ -59,30 +61,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-class _Progress:
-    """Prints a report line at most every five seconds."""
+class _Reporter(CrawlerEvents):
+    """A progress line at most every five seconds, and a line for every block and retry as it happens."""
 
     def __init__(self, label: str, stream: TextIO = sys.stderr) -> None:
         self._label, self._stream, self._next = label, stream, 0.0
 
-    def __call__(self, report: CrawlReport) -> None:
+    def on_progress(self, report: CrawlReport) -> None:
         if time.monotonic() >= self._next:
             self._next = time.monotonic() + 5
-            print(f"[{self._label}] {_describe(report)}", file=self._stream, flush=True)
+            self._print(self._label, _describe(report))
+
+    def on_block(self, error: TripBlockedError, pause_s: float, stopping: bool) -> None:
+        block_id = f", blockId {error.block_id}" if error.block_id else ""
+        block = f"whaleguard block (HTTP {error.status}{block_id})"
+        if stopping:
+            self._print("trip", f"{block}: stopping here, rerun to resume")
+        else:
+            self._print("trip", f"{block}: pausing {pause_s:.0f} s, then on at half the rate")
+
+    def on_retry(self, error: TripError, wait_s: float) -> None:
+        self._print("trip", f"{error}; again in {wait_s:.0f} s")
+
+    def _print(self, label: str, line: str) -> None:
+        print(f"[{label}] {line}", file=self._stream, flush=True)
 
 
 def _describe(report: CrawlReport) -> str:
     return (f"hotels {report.hotels:,} | contacts {report.contacts:,} | failed {report.failed} | "
             f"gap {report.gap:,} | requests {report.requests:,}")
-
-
-def _tell(stream: TextIO) -> Callable[[str], None]:
-    """What the crawler says about a block or a retry, printed as it happens."""
-
-    def tell(message: str) -> None:
-        print(f"[trip] {message}", file=stream, flush=True)
-
-    return tell
 
 
 def _describe_city(stats: CityStats) -> str:
@@ -119,7 +126,7 @@ async def run(args: argparse.Namespace, stream: TextIO = sys.stderr) -> int:
     )
     client = AsyncTripClient(
         concurrency=args.concurrency, requests_per_minute=args.requests_per_minute,
-        locale=args.locale, currency=args.currency,
+        requests_per_hour=args.requests_per_hour, locale=args.locale, currency=args.currency,
     )
     with HotelStore(args.db) as store:
         if args.export:
@@ -131,7 +138,7 @@ async def run(args: argparse.Namespace, stream: TextIO = sys.stderr) -> int:
 
         async with client:
             reasons: list[StopReason] = []
-            crawler = HotelCrawler(client, store, config, _Progress("list", stream), _tell(stream))
+            crawler = HotelCrawler(client, store, config, _Reporter("list", stream))
             for keyword in args.city:
                 try:
                     city = await client.find_destination(keyword)
@@ -147,7 +154,7 @@ async def run(args: argparse.Namespace, stream: TextIO = sys.stderr) -> int:
                 reasons.append(report.reason)
             if not args.list_only:
                 contacts = await HotelCrawler(
-                    client, store, config, _Progress("contact", stream), _tell(stream)
+                    client, store, config, _Reporter("contact", stream)
                 ).fetch_contacts()
                 print(f"contacts done ({contacts.reason.value}): {_describe(contacts)}", file=stream)
                 reasons.append(contacts.reason)

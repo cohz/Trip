@@ -14,11 +14,14 @@ from test_client import LIST, FakeSession, make_client, run
 from trip import (
     Contact,
     CrawlConfig,
+    CrawlerEvents,
+    CrawlStopped,
     Destination,
     Hotel,
     HotelCrawler,
     HotelPage,
     HotelStore,
+    Stay,
     StopReason,
     TripBlockedError,
     TripError,
@@ -47,7 +50,9 @@ class FakeClient:
         self.calls = 0
         self.passes = 0
         self.requests_per_minute = 300
-        self.rates = []
+        self.requests_per_hour = 1500
+        self.rates = []  # the minute's budget after each time it was lowered
+        self.hours = []  # the hour's, the same way
         self.empty = set()  # ids whose detail page carries no data
         self.bad = set()  # ids whose detail page always fails
         self._rng = random.Random(seed)
@@ -57,6 +62,10 @@ class FakeClient:
     def set_requests_per_minute(self, rate):
         self.requests_per_minute = rate
         self.rates.append(rate)
+
+    def set_requests_per_hour(self, rate):
+        self.requests_per_hour = rate
+        self.hours.append(rate)
 
     async def find_destination(self, keyword):
         self.calls += 1
@@ -104,10 +113,12 @@ class FakeClient:
 
     async def contact(self, hotel):
         self.calls += 1
+        call = self.calls
+        await asyncio.sleep(0)  # every request in flight is out before any of them is answered
         hotel_id = hotel.hotel_id if isinstance(hotel, Hotel) else hotel
         if hotel_id in self.bad:
             raise TripError("HTTP 500 for the detail page")
-        if error := self.fault(self.calls):
+        if error := self.fault(call):
             raise error
         if hotel_id in self.empty:
             return None
@@ -122,14 +133,39 @@ def config(**overrides):
     return CrawlConfig(**{"backoff_s": 0.001, "block_pause_s": 0.001, **overrides})
 
 
-def crawl(client, store, city="Seoul", **overrides):
-    on_event = overrides.pop("on_event", None)
-    return asyncio.run(HotelCrawler(client, store, config(**overrides), on_event=on_event).crawl(city))
+def crawl(client, store, city="Seoul", events=None, **overrides):
+    return asyncio.run(HotelCrawler(client, store, config(**overrides), events).crawl(city))
 
 
-def fetch_contacts(client, store, **overrides):
-    on_event = overrides.pop("on_event", None)
-    return asyncio.run(HotelCrawler(client, store, config(**overrides), on_event=on_event).fetch_contacts())
+def fetch_contacts(client, store, events=None, **overrides):
+    limit = overrides.pop("limit", None)
+    return asyncio.run(HotelCrawler(client, store, config(**overrides), events).fetch_contacts(limit=limit))
+
+
+class Recorder(CrawlerEvents):
+    """Keeps what the crawler reports."""
+
+    def __init__(self):
+        self.blocks = []  # (HTTP status, pause seconds, stopping)
+        self.retries = []  # the error, once a retry
+        self.hotels = []  # ids, once a pass
+        self.contacts = []  # ids
+        self.failures = []  # what failed, once each
+
+    def on_block(self, error, pause_s, stopping):
+        self.blocks.append((error.status, pause_s, stopping))
+
+    def on_retry(self, error, wait_s):
+        self.retries.append(error)
+
+    def on_hotel(self, hotel):
+        self.hotels.append(hotel.hotel_id)
+
+    def on_contact(self, hotel, contact):
+        self.contacts.append(hotel.hotel_id)
+
+    def on_failure(self, what, error):
+        self.failures.append(what)
 
 
 class CrawlerTest(unittest.TestCase):
@@ -204,36 +240,84 @@ class CrawlerTest(unittest.TestCase):
     def test_stops_when_blocked_and_resumes(self):
         fault = lambda n: TripBlockedError(432, "whaleguard blockId: t", "t")
         client = FakeClient(self.hotels, fault)
-        events = []
-        report = crawl(client, self.store, on_event=events.append)
+        events = Recorder()
+        report = crawl(client, self.store, events=events)
         self.assertEqual((report.reason, report.requests, client.calls), (StopReason.BLOCKED, 5, 5))
-        self.assertEqual(len(events), 5)  # one line a block, the last saying that the run gives up
-        self.assertIn("block 1 in a row (HTTP 432, blockId t): pausing", events[0])
-        self.assertTrue(events[-1].endswith("stopping here, rerun to resume"))
+        self.assertEqual([stopping for _, _, stopping in events.blocks], [False] * 4 + [True])
+        self.assertLess(events.blocks[0][1], events.blocks[1][1])  # every pause longer than the one before
+        self.assertEqual(client.rates, [150])  # slowed down once a block, not once a refused request
+        self.assertEqual(client.hours, [750])  # both budgets
         self.assertEqual(crawl(FakeClient(self.hotels), self.store).reason, StopReason.COMPLETE)
 
         crawl(FakeClient(self.hotels), self.store)
         client = FakeClient(self.hotels, fault)
         client.calls = 0
-        report = fetch_contacts(client, self.store)
+        events = Recorder()
+        report = fetch_contacts(client, self.store, events=events)
         self.assertEqual(report.reason, StopReason.BLOCKED)
-        self.assertLessEqual(report.requests, 8)  # the four in flight, then one more
+        self.assertEqual(len(events.blocks), 5)  # the four in flight count as one block, five times over
+        self.assertEqual(report.requests, 4 * 5)
         self.assertEqual(self.city().contacts, 0)
 
     def test_a_block_that_lifts_and_a_retry_are_reported_too(self):
         fault = lambda n: TripBlockedError(432, "whaleguard blockId: t", "t") if n <= 2 else None
-        events = []
-        report = crawl(FakeClient(self.hotels, fault), self.store, on_event=events.append)
+        events = Recorder()
+        report = crawl(FakeClient(self.hotels, fault), self.store, events=events)
         self.assertEqual(report.reason, StopReason.COMPLETE)
-        self.assertEqual(len(events), 2)
-        self.assertIn("block 2 in a row", events[1])
-        self.assertIn("pausing", events[1])
+        self.assertEqual(len(events.blocks), 2)
+        self.assertEqual(events.blocks[1][2], False)  # not stopping: the run goes on
 
         client = FakeClient(self.hotels, lambda n: TripError("no answer for 60 s") if n == 3 else None)
-        fetch_contacts(client, self.store, retries=1, on_event=events.append)
-        self.assertEqual(len(events), 3)
-        self.assertIn("no answer for 60 s; again in", events[2])
-        self.assertIn("(retry 1 of 1)", events[2])
+        fetch_contacts(client, self.store, events=events, retries=1)
+        self.assertEqual(len(events.retries), 1)
+        self.assertIn("no answer for 60 s", str(events.retries[0]))
+
+    def test_reports_every_hotel_contact_and_failure(self):
+        client = FakeClient(self.hotels)
+        client.bad, client.empty = {1003}, {1005}
+        events = Recorder()
+        report = crawl(client, self.store, passes=1, events=events)
+        self.assertEqual((len(events.hotels), len(set(events.hotels))), (report.hotels,) * 2)  # once a pass
+        report = fetch_contacts(client, self.store, events=events)
+        self.assertEqual(len(events.contacts), self.city().contacts)
+        self.assertCountEqual(events.failures, ["the contact of Hotel 3", "the contact of Hotel 5"])  # once each
+        self.assertEqual((report.reason, report.failed), (StopReason.INCOMPLETE, 2))
+
+    def test_contacts_can_be_limited_to_a_number_a_run(self):
+        crawl(FakeClient(self.hotels), self.store)
+        client = FakeClient(self.hotels)
+        report = fetch_contacts(client, self.store, limit=10)
+        self.assertEqual((report.reason, report.requests, self.city().pending),
+                         (StopReason.COMPLETE, 10, self.city().hotels - 10))
+        report = fetch_contacts(client, self.store)
+        self.assertEqual((report.reason, self.city().pending), (StopReason.COMPLETE, 0))
+
+    def test_a_pipeline_of_its_own_sends_through_the_crawler(self):
+        client = FakeClient(self.hotels, lambda n: TripBlockedError(432, "whaleguard blockId: t", "t") if n == 1 else None)
+        events = Recorder()
+        crawler = HotelCrawler(client, config=config(), events=events)  # no store: the pipeline keeps what it reads
+
+        async def pipeline() -> int:
+            city = await crawler.send(lambda: client.find_destination("Seoul"))  # blocked once, waited out
+            read = 0
+            async for hotel in client.iter_hotels(city, Stay.ahead(14), max_pages=1, page_size=25, send=crawler.send):
+                await crawler.send(partial(client.contact, hotel))
+                read += 1
+            return read
+
+        self.assertGreater(asyncio.run(pipeline()), 20)  # a page's worth of contacts
+        self.assertEqual((len(events.blocks), client.rates), (1, [150]))
+
+    def test_send_raises_crawl_stopped_when_the_waf_will_not_lift(self):
+        client = FakeClient(self.hotels, lambda n: TripBlockedError(432, "whaleguard blockId: t", "t"))
+        events = Recorder()
+        crawler = HotelCrawler(client, config=config(), events=events)
+        with self.assertRaises(CrawlStopped) as caught:
+            asyncio.run(crawler.send(lambda: client.find_destination("Seoul")))
+        self.assertEqual((caught.exception.reason, client.calls, len(events.blocks)), (StopReason.BLOCKED, 5, 5))
+        self.assertIsInstance(caught.exception, TripError)
+        with self.assertRaises(ValueError):  # there is nothing to store a crawl into
+            asyncio.run(crawler.crawl("Seoul"))
 
     def test_stops_on_persistent_errors_and_retries(self):
         fault = lambda n: TripError("down") if n > 1 else None

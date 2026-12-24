@@ -30,13 +30,17 @@ SITE = "https://www.trip.com"
 LOCALE, CURRENCY = Locale.EN_US, Currency.USD
 IMPERSONATE = "chrome"  # curl_cffi TLS profile: the WAF judges the fingerprint first
 LEAD_DAYS = 14  # default stay: two weeks ahead
-DEFAULT_PASSES = 3  # list passes per city; one pass gets about 93% of a large city
+DEFAULT_PASSES = 3  # list passes per city; one pass gets 93 to 98% of a large city
 USELESS_PAGES = 2  # pages in a row that add nothing before a pass ends, should the last page never be flagged
-# Measured 2026-12-24 from one IP: about 900 detail-page requests in any 60 seconds were
-# followed by HTTP 432 "whaleguard block" for roughly three minutes. The defaults are a
-# third of that.
+# Measured 2026-12-24 from one IP. About 900 detail-page requests in any 60 seconds were
+# followed by HTTP 432 "whaleguard block" for roughly three minutes. At a third of that
+# pace the WAF blocked as well, on the 2,102nd request within 7.4 minutes, and thirty
+# minutes later it still held. So it counts over a longer window too, of a length that
+# was not found out. The defaults stay under both counts.
 DEFAULT_REQUESTS_PER_MINUTE = 300  # per endpoint
-DEFAULT_WINDOW_SECONDS = 60.0  # the window that threshold was measured over
+DEFAULT_WINDOW_SECONDS = 60.0  # the window the first threshold was measured over
+DEFAULT_REQUESTS_PER_HOUR = 1500  # per endpoint; the longer count stopped at 2,101 requests
+HOUR_SECONDS = 3600.0  # the window the longer count is assumed to be kept over
 DEFAULT_CONCURRENCY = 8  # requests in flight; 32 in parallel went through
 SOA_PATH = "/restapi/soa2"  # f"{SITE}{SOA_PATH}/<service>/<operation>"
 DETAIL_PATH = "/hotels/detail/"

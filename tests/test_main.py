@@ -20,7 +20,8 @@ class ParseArgsTest(unittest.TestCase):
     def test_defaults(self):
         args = parse_args([])
         self.assertEqual((args.city, args.db, args.export), ([], "trip.db", None))
-        self.assertEqual((args.passes, args.requests_per_minute, args.concurrency), (3, 300, 8))
+        self.assertEqual((args.passes, args.requests_per_minute, args.requests_per_hour, args.concurrency),
+                         (3, 300, 1500, 8))
         self.assertIs(args.locale, Locale.EN_US)
         self.assertIs(args.currency, Currency.USD)
         self.assertEqual((args.max_pages, args.page_size, args.max_requests, args.list_only), (None, None, None, False))

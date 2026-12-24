@@ -50,8 +50,8 @@ async with trip.AsyncTripClient() as client:
   every hotel it has ever seen.
 - **Fills the gaps.** A rerun asks only for what is missing: contacts not read yet, contacts that failed,
   list passes not done.
-- **Stays under the WAF.** Requests are paced per endpoint over a sliding window. A block pauses the run,
-  halves its rate, and it resumes where it stopped.
+- **Stays under the WAF.** Requests are paced per endpoint to a minute's count and an hour's. A block
+  pauses the run, halves both budgets, and it resumes where it stopped.
 - **Stays home.** One SQLite file, one dependency. Your requests carry no account of yours.
 
 ## Command line
@@ -62,12 +62,15 @@ python -m trip Seoul Busan --list-only             # build the lists first
 python -m trip Seoul --passes 6                    # top the list up: more passes, fewer hotels missing
 python -m trip --db trip.db --export seoul.csv     # one stored city as CSV, UTF-8 with BOM
 python -m trip --db trip.db                        # what the store holds and what is still missing
-python example.py --city Seoul --contacts 3        # the whole list of a city and three contacts
+
+python example.py                                  # one city, every contact, printed as it happens
+python example.py --city Jeju --contacts 20        # another city, twenty of them
 ```
 
-Every run ends with one line per city: hotels listed against the number the service reports (the
-difference is the `gap`), contacts read, how many are pending and how many failed. `python example.py --help`
-and `python -m trip --help` list the rest.
+Every `python -m trip` run ends with one line per city: hotels listed against the number the service
+reports (the `gap`), contacts read, how many are pending and how many failed. `example.py` keeps what it
+reads in memory only and prints every hotel as it comes, its contact right below. `python example.py --help` and
+`python -m trip --help` list the rest.
 
 ## How it works
 
@@ -81,8 +84,9 @@ and `python -m trip --help` list the rest.
    pass adds nothing.
 3. **Stop at the right page.** A pass ends at the page the service flags as last, or at an empty one, or
    after two pages in a row that add nothing. Remaining pages are requested concurrently, in order.
-4. **Blocks are waited out.** Backoff is exponential, capped, and jittered. After a block the run goes on
-   at half its rate.
+4. **Blocks are waited out.** Pauses double from `block_pause_s`, capped and jittered, and the requests
+   that were in flight when the block showed count as one block. After it the run goes on at half its
+   budgets.
 
 ## whaleguard
 
@@ -91,9 +95,13 @@ HTTP 432 on the hotel pages. Scrapers of other Ctrip endpoints report 423, 430 a
 
 - **It judges the TLS fingerprint first.** A plain HTTP client is turned away at once. curl_cffi speaking
   Chrome's TLS is what gets through.
-- **It counts per exit IP and per endpoint.** Measured 2026-12-24 from one IP: about 900 detail-page
-  requests in any 60 seconds, then roughly three minutes of blocks. The lists and the rest of the site
-  were not affected. The defaults are a third of that.
+- **It counts per exit IP and per endpoint, over more than one window.** Measured 2026-12-24 from one
+  IP: about 900 detail-page requests in any 60 seconds, then HTTP 432 for roughly three minutes. And at
+  300 a minute, a third of that, the 2,102nd request within 7.4 minutes was refused as well. That block
+  was still there thirty minutes later, while a request was tried every thirty seconds; whether the
+  trying prolonged it was not found out. The list endpoints were served throughout. The length of
+  that second window was not pinned down either: the defaults assume an hour, 1,500 requests, of
+  which only the first 300 go at once.
 - **The `blockId` is not a puzzle.** It names the block event; there is nothing to compute.
 
 Public scrapers deal with the block in one of four ways: keep the rate low, stop and resume later
@@ -102,8 +110,8 @@ refused (`LO-HINA/LOFlight`, `hy592070616/AirfareScraper`); rotate exit IPs thro
 (`xiazhimiao/ctrip-comment-scraper`); or borrow a trusted browser profile
 (`dengmeiluan/ticket-monitoring`). No repository makes the block go away.
 
-trip takes the first road, as amap does. It keeps under the measured limit, and when a block happens
-anyway it pauses (`block_pause_s`, doubling with each block in a row), halves its budget, and resumes
+trip takes the first road, as amap does. It paces requests under both counts, and when a block happens
+anyway it pauses (`block_pause_s`, doubling with each block in a row), halves both budgets, and resumes
 what is left. After `max_blocks_in_a_row` it stops with `BLOCKED`, and a rerun continues. Every pause and
 every retry is printed as it happens, with the `blockId`, so a silent minute is never unexplained. It
 does not rotate proxies or drive a browser: those get around a protection the site put there on
@@ -116,18 +124,20 @@ Reverse-engineered, for personal research and collecting your own data. It uses 
 endpoints; respecting the service's terms is on you.
 
 - **A contact is what the property registered with Trip.com.** For a chain that is a brand address
-  (`…@accor.com`); for a small property often the owner's own phone and e-mail. Of 500 Seoul hotels,
-  480 had an e-mail and 468 a phone number.
+  (`…@accor.com`); for a small property often the owner's own phone and e-mail. The top of a city's list
+  is fuller than its tail: of the first 500 Seoul hotels 480 had an e-mail; of 2,099 read in one run,
+  1,441 had one and 1,822 a phone number.
 - **Hotel names follow `locale`.** Without a locale in the request body the service answers in Chinese.
 - **City search matches loosely.** A misspelt term resolves to some city all the same. `Destination.matched`
   is `False` then, and the command line warns.
 - **The reported total is a claim.** It never shrinks to what a pass lists, so `gap` is what further passes
   can still find.
-- **The detail page is heavy**, about 450 KB a hotel once decoded, about 1 GB for a city of 2,400, and
-  eight minutes at the default rate.
-- **Rarely a request gets no answer at all.** Once in 210 requests during testing, seven in flight at the
-  same time, the service said nothing until the timeout (60 s). They were sent again and went through;
-  the line on the terminal says so when it happens.
+- **The detail page is heavy**, about 450 KB a hotel once decoded, about 1 GB for a city of 2,400. The
+  first 300 come in a minute; the rest, twenty a minute, so such a city takes under two hours at the
+  default budgets. `--requests-per-hour` raises the pace, and the risk.
+- **Rarely a request gets no answer at all.** Once in about 2,400 requests during testing, seven in flight
+  at the same time, the service said nothing until the timeout (60 s). They were sent again and went
+  through; `python -m trip` and `example.py` print a line when it happens.
 
 ## Develop
 

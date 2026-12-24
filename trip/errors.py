@@ -23,7 +23,7 @@ class TripBlockedError(TripError):
     """
 
     def __init__(self, status: int, detail: str = "", block_id: str | None = None) -> None:
-        note = f" (blockId {block_id})" if block_id else ""
+        note = f" (blockId {block_id})" if block_id and block_id not in detail else ""
         super().__init__(f"HTTP {status}: {detail}{note}")
         self.status = status
         self.block_id = block_id

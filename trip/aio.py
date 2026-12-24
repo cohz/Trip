@@ -2,8 +2,9 @@
 
 The one dependency is curl_cffi: its ``AsyncSession`` speaks Chrome's TLS, and the
 WAF turns a plain client away on the fingerprint alone. ``concurrency`` is the
-number of requests in flight; ``requests_per_minute`` bounds each endpoint over a
-sliding window, which is the shape in which the WAF counts.
+number of requests in flight; ``requests_per_minute`` bounds each endpoint over
+a sliding minute, as the WAF counts, and ``requests_per_hour`` over an hour: the
+minute's requests go at once, the rest of the hour's one by one.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import asyncio
 import inspect
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from math import ceil
 from typing import Literal, Protocol, Self, TypeVar
@@ -89,6 +90,56 @@ class RateLimiter:
             await asyncio.sleep(delay)
 
 
+class TokenBucket:
+    """Lets ``capacity`` requests through at once, then one every ``1 / refill`` seconds, in order.
+
+    A sliding window would let an hour's budget go in five minutes and then hold for
+    fifty-five. Over the hour this admits no more, and it never goes quiet.
+    """
+
+    def __init__(self, capacity: int, refill: float) -> None:
+        if capacity < 1:
+            raise ValueError("capacity must be >= 1")
+        if refill <= 0:
+            raise ValueError("refill must be > 0")
+        self._capacity = capacity
+        self._refill = refill  # tokens a second
+        self._tokens = float(capacity)
+        self._updated = time.monotonic()
+        self._lock = asyncio.Lock()
+
+    @property
+    def capacity(self) -> int:
+        return self._capacity
+
+    @capacity.setter
+    def capacity(self, value: int) -> None:
+        if value < 1:
+            raise ValueError("capacity must be >= 1")
+        self._capacity = value
+        self._tokens = min(self._tokens, float(value))
+
+    @property
+    def refill(self) -> float:
+        return self._refill
+
+    @refill.setter
+    def refill(self, value: float) -> None:
+        if value <= 0:
+            raise ValueError("refill must be > 0")
+        self._refill = value
+
+    async def wait(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            self._tokens = min(float(self._capacity), self._tokens + (now - self._updated) * self._refill)
+            self._updated = now
+            self._tokens -= 1  # below zero: a reservation for the next token, taken in order
+            ready = self._updated - self._tokens / self._refill
+        if (delay := ready - time.monotonic()) > 0:
+            await asyncio.sleep(delay)
+
+
 class AsyncTripClient:
     """Rate-limited client of the hotel list and detail data.
 
@@ -106,6 +157,8 @@ class AsyncTripClient:
         concurrency: int = params.DEFAULT_CONCURRENCY,
         requests_per_minute: int = params.DEFAULT_REQUESTS_PER_MINUTE,
         window_seconds: float = params.DEFAULT_WINDOW_SECONDS,
+        requests_per_hour: int = params.DEFAULT_REQUESTS_PER_HOUR,
+        hour_seconds: float = params.HOUR_SECONDS,
         timeout: float = 60.0,
         locale: Locale = params.LOCALE,
         currency: Currency = params.CURRENCY,
@@ -113,13 +166,19 @@ class AsyncTripClient:
     ) -> None:
         if concurrency < 1:
             raise ValueError("concurrency must be >= 1")
+        if requests_per_hour <= requests_per_minute:
+            raise ValueError("requests_per_hour must be above requests_per_minute: the first minute goes at once")
         self.concurrency = concurrency
+        self._hour_seconds = hour_seconds
         self.request_count = 0
         self._timeout = timeout
         self._head = params.head(locale, currency)
-        self._limiters = {
+        self._minute = {
             surface: RateLimiter(requests_per_minute, window_seconds) for surface in Surface
         }
+        # The hour: the minute's requests at once, then the rest of the hour's, one by one.
+        refill = (requests_per_hour - requests_per_minute) / hour_seconds
+        self._hour = {surface: TokenBucket(requests_per_minute, refill) for surface in Surface}
         self._gate = asyncio.Semaphore(concurrency)
         self._session: AsyncSession = (
             session if session is not None
@@ -141,19 +200,36 @@ class AsyncTripClient:
 
     @property
     def requests_per_minute(self) -> int:
-        return self._limiters[Surface.DETAIL].limit
+        return self._minute[Surface.DETAIL].limit
+
+    @property
+    def requests_per_hour(self) -> int:
+        bucket = self._hour[Surface.DETAIL]
+        return self.requests_per_minute + round(bucket.refill * self._hour_seconds)
 
     def set_requests_per_minute(self, limit: int) -> None:
         """Give every endpoint the same budget; a run that was blocked lowers it."""
-        for limiter in self._limiters.values():
+        for limiter in self._minute.values():
             limiter.limit = limit
+        for bucket in self._hour.values():
+            bucket.capacity = limit
+
+    def set_requests_per_hour(self, limit: int) -> None:
+        """The same: an hour's count, of which the minute's requests go at once."""
+        if limit <= self.requests_per_minute:
+            raise ValueError("requests_per_hour must be above requests_per_minute")
+        for bucket in self._hour.values():
+            bucket.refill = (limit - self.requests_per_minute) / self._hour_seconds
 
     # ----------------------------------------------------------------- requests
 
     async def _request(self, surface: Surface, method: Method, url: str, **request: object) -> Response:
         """Send exactly one request, rate limited; raises on anything but a clean 200."""
-        async with self._gate:  # bounds what is in flight; the window bounds it per minute
-            await self._limiters[surface].wait()
+        # The budgets are waited for outside the gate: a task held for a minute must not keep
+        # a place in flight from the other endpoint.
+        await self._hour[surface].wait()
+        await self._minute[surface].wait()
+        async with self._gate:  # bounds what is in flight
             self.request_count += 1
             try:
                 response = await self._session.request(
@@ -242,7 +318,7 @@ class AsyncTripClient:
         page_size: int | None = None,
         send: Send | None = None,
         on_page: Callable[[HotelPage], None] | None = None,
-    ) -> AsyncIterator[Hotel]:
+    ) -> AsyncGenerator[Hotel, None]:
         """Hotels of one pass over the list, each id once.
 
         Pages overlap when the service re-ranks between requests, so a page that adds

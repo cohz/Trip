@@ -106,6 +106,7 @@ class FakeSession:
 
 
 def make_client(session: FakeSession, **options: object) -> AsyncTripClient:
+    options.setdefault("requests_per_hour", 1_000_000)  # the tests do not wait for an hour's budget
     return AsyncTripClient(session=session, concurrency=4, requests_per_minute=100000, **options)  # type: ignore[arg-type]
 
 
@@ -198,7 +199,8 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(rejected.exception.status, 404)
 
     def test_rate_limit_holds_a_window(self):
-        client = AsyncTripClient(session=self.session, concurrency=8, requests_per_minute=5, window_seconds=0.2)
+        client = AsyncTripClient(session=self.session, concurrency=8, requests_per_minute=5, window_seconds=0.2,
+                                 requests_per_hour=1_000_000)
 
         async def burst() -> list[None]:
             return list(await asyncio.gather(*(client.find_destination("Seoul") for _ in range(10))))
@@ -208,15 +210,59 @@ class ClientTest(unittest.TestCase):
         self.assertGreaterEqual(time.monotonic() - started, 0.19)
         self.assertEqual(client.request_count, 10)
 
+    def test_the_hour_budget_goes_at_an_even_pace(self):
+        # Four at once, then two more over a fifth of a second: one every tenth of a second.
+        client = AsyncTripClient(session=self.session, concurrency=8, requests_per_minute=4, window_seconds=0.01,
+                                 requests_per_hour=6, hour_seconds=0.2)
+        arrival: list[float] = []
+
+        async def ten() -> None:
+            async def one() -> None:
+                await client.find_destination("Seoul")
+                arrival.append(time.monotonic())
+
+            await asyncio.gather(*(one() for _ in range(10)))
+
+        started = time.monotonic()
+        run(ten())
+        at = sorted(t - started for t in arrival)
+        self.assertLess(at[3], 0.09)  # the minute's four go at once
+        self.assertGreaterEqual(at[4], 0.09)  # then one at a time
+        self.assertGreaterEqual(at[9], 0.5)  # the tenth half a second after them
+        self.assertEqual(client.requests_per_hour, 6)
+        client.set_requests_per_hour(8)
+        self.assertEqual(client.requests_per_hour, 8)
+        with self.assertRaises(ValueError):
+            client.set_requests_per_hour(4)  # nothing would be left to spread over the hour
+
+    def test_a_task_held_by_a_budget_keeps_no_place_in_flight(self):
+        client = AsyncTripClient(session=self.session, concurrency=1, requests_per_minute=2, window_seconds=0.01,
+                                 requests_per_hour=3, hour_seconds=0.3)
+
+        async def held_detail_then_list() -> None:
+            await client.contact(1000)
+            await client.contact(1001)  # the minute's two detail pages: straight through
+            held = asyncio.ensure_future(client.contact(1002))  # the third: held for a third of a second
+            await asyncio.sleep(0.05)  # it is waiting by now
+            started = time.monotonic()
+            await client.find_destination("Seoul")  # the other endpoint: must not wait behind it
+            self.assertLess(time.monotonic() - started, 0.2)
+            await held
+
+        run(held_detail_then_list())
+        self.assertEqual(client.request_count, 4)
+
     def test_the_budget_reaches_every_endpoint(self):
         self.assertEqual(self.client.requests_per_minute, 100000)
         self.client.set_requests_per_minute(150)
-        self.assertEqual(self.client.requests_per_minute, 150)
+        self.client.set_requests_per_hour(300)
+        self.assertEqual((self.client.requests_per_minute, self.client.requests_per_hour), (150, 300))
 
 
 class SyncTest(unittest.TestCase):
     def test_sync_calls_share_the_asyncio_client(self):
-        options = {"session": FakeSession({1000: "Hotel 0", 1001: "Hotel 1"}), "requests_per_minute": 100000}
+        options = {"session": FakeSession({1000: "Hotel 0", 1001: "Hotel 1"}), "requests_per_minute": 100000,
+                   "requests_per_hour": 1_000_000}
         seoul = find_destination("Seoul", **options)  # type: ignore[arg-type]
         listed = hotels(seoul, **options)  # type: ignore[arg-type]
         self.assertEqual(seoul.city_id, 274)
