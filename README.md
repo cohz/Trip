@@ -140,3 +140,7 @@ layer, so the suite needs no network. Written and tested with curl_cffi 0.17 on 
 
 Issues and pull requests are welcome. For a bug, include the call you made and the error or response you
 got. For a change, add a test and run the suite above.
+
+## License
+
+[MIT](LICENSE)

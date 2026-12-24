@@ -8,6 +8,8 @@ dynamic = ["version"]
 description = "Trip.com hotel search and contact lookup through the site's own data services: list, crawl, resume"
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = ["curl_cffi>=0.7"]
 
 [project.scripts]
