@@ -1,0 +1,142 @@
+<h1 align="center">trip</h1>
+
+<p align="center"><strong>Read Trip.com's hotel pages the way the site itself does. No key, no login.</strong></p>
+
+<p align="center">
+Search a city's hotels and read each property's published phone number and e-mail.<br>
+asyncio, one SQLite file, resume where you stopped. One dependency.
+</p>
+
+---
+
+**trip talks to the data services behind Trip.com's hotel pages.** It pages through a city's hotel
+list and hands you each property's contact: the phone numbers and the e-mail it publishes.
+
+## Start in 30 seconds
+
+```console
+pip install .
+```
+
+Run that in this folder. No key, no cookie, no config. One dependency (curl_cffi), Python 3.11 or newer.
+
+## What you get
+
+```python
+import trip
+
+seoul = trip.find_destination("Seoul")
+hotels = trip.hotels(seoul, max_pages=2)            # one pass over two pages, no detail call
+for hotel in hotels[:5]:
+    contact = trip.contact(hotel)                    # opens the property's page once
+    print(hotel.name, contact.phones, contact.email)
+```
+
+Or with asyncio, one connection for everything:
+
+```python
+async with trip.AsyncTripClient() as client:
+    seoul = await client.find_destination("Seoul")
+    async for hotel in client.iter_hotels(seoul, trip.Stay.ahead(14), max_pages=2):
+        print(hotel.name, await client.contact(hotel))
+```
+
+## Why trip
+
+- **No key.** No registration and no login. The server can still block you, see below.
+- **No magic numbers.** City id, hotel count, last page and the largest page size are looked up at run time.
+- **Reads the whole city.** One list pass hides a few percent of it. `HotelCrawler` lists again and keeps
+  every hotel it has ever seen.
+- **Fills the gaps.** A rerun asks only for what is missing: contacts not read yet, contacts that failed,
+  list passes not done.
+- **Stays under the WAF.** Requests are paced per endpoint over a sliding window. A block pauses the run,
+  halves its rate, and it resumes where it stopped.
+- **Stays home.** One SQLite file, one dependency. Your requests carry no account of yours.
+
+## Command line
+
+```console
+python -m trip Seoul --db trip.db                  # list the city and read every contact; rerun to resume
+python -m trip Seoul Busan --list-only             # build the lists first
+python -m trip Seoul --passes 6                    # top the list up: more passes, fewer hotels missing
+python -m trip --db trip.db --export seoul.csv     # one stored city as CSV, UTF-8 with BOM
+python -m trip --db trip.db                        # what the store holds and what is still missing
+```
+
+Every run ends with one line per city: hotels listed against the number the service reports (the
+difference is the `gap`), contacts read, how many are pending and how many failed. `python -m trip --help`
+lists the rest. `python search.py ...` is the same command under its earlier name.
+
+## How it works
+
+1. **No fixed page size.** The list service refuses sizes above a cap with HTTP 400 (the cap was 25 on
+   2026-12-24). `max_page_size()` finds it at run time, once a run, by doubling up and bisecting down.
+   A 400 is an answer, not an error: such a request is never sent again.
+2. **The list is read more than once.** The service re-orders a share of a large list on every request, so
+   pages overlap. Seoul, 2,407 hotels reported, came back with 2,241 distinct hotels on one pass, 2,308
+   after two and 2,352 after three. The crawler lists up to `passes` times and stops early once a pass
+   adds nothing.
+3. **Stop at the right page.** A pass ends at the page the service flags as last, or at an empty one, or
+   after two pages in a row that add nothing. Remaining pages are requested concurrently, in order.
+4. **Blocks are waited out.** Backoff is exponential, capped, and jittered. After a block the run goes on
+   at half its rate.
+
+## whaleguard
+
+Trip.com's WAF answers automated traffic with a few bytes naming itself, `whaleguard blockId: …`, and
+HTTP 432 on the hotel pages. Scrapers of other Ctrip endpoints report 423, 430 and 431 as well.
+
+- **It judges the TLS fingerprint first.** A plain HTTP client is turned away at once. curl_cffi speaking
+  Chrome's TLS is what gets through.
+- **It counts per exit IP and per endpoint.** Measured 2026-12-24 from one IP: about 900 detail-page
+  requests in any 60 seconds, then roughly three minutes of blocks. The lists and the rest of the site
+  were not affected. The defaults are a third of that.
+- **The `blockId` is not a puzzle.** It names the block event; there is nothing to compute.
+
+Public scrapers deal with the block in one of four ways: keep the rate low, stop and resume later
+(`xingluofan/ticket_prices`, `Bill666666/trip-mcp`); switch to a real browser when the HTTP path is
+refused (`LO-HINA/LOFlight`, `hy592070616/AirfareScraper`); rotate exit IPs through proxies
+(`xiazhimiao/ctrip-comment-scraper`); or borrow a trusted browser profile
+(`dengmeiluan/ticket-monitoring`). No repository makes the block go away.
+
+trip takes the first road, as amap does. It keeps under the measured limit, and when a block happens
+anyway it pauses (`block_pause_s`, doubling with each block in a row), halves its budget, and resumes
+what is left. After `max_blocks_in_a_row` it stops with `BLOCKED`, and a rerun continues. Every pause and
+every retry is printed as it happens, with the `blockId`, so a silent minute is never unexplained. It
+does not rotate proxies or drive a browser: those get around a protection the site put there on
+purpose, and courts in Korea have convicted scraping that went around an IP block (the Auction case).
+Keep the rate low.
+
+## Good to know
+
+Reverse-engineered, for personal research and collecting your own data. It uses Trip.com's private
+endpoints; respecting the service's terms is on you.
+
+- **A contact is what the property registered with Trip.com.** For a chain that is a brand address
+  (`…@accor.com`); for a small property often the owner's own phone and e-mail. Of 500 Seoul hotels,
+  480 had an e-mail and 468 a phone number.
+- **Hotel names follow `locale`.** Without a locale in the request body the service answers in Chinese.
+- **City search matches loosely.** A misspelt term resolves to some city all the same. `Destination.matched`
+  is `False` then, and the command line warns.
+- **The reported total is a claim.** It never shrinks to what a pass lists, so `gap` is what further passes
+  can still find.
+- **The detail page is heavy**, about 450 KB a hotel once decoded, about 1 GB for a city of 2,400, and
+  eight minutes at the default rate.
+- **Rarely a request gets no answer at all.** Once in 210 requests during testing, seven in flight at the
+  same time, the service said nothing until the timeout (60 s). They were sent again and went through;
+  the line on the terminal says so when it happens.
+
+## Develop
+
+```console
+python -m unittest discover -s tests
+```
+
+Offline tests: a fake client reproduces the measured server behaviour (a list that hides 7% of a city on
+every pass, a page-size cap, blocks after so many requests), and a fake session stands in for the HTTP
+layer, so the suite needs no network. Written and tested with curl_cffi 0.17 on Python 3.14.
+
+## Contributing
+
+Issues and pull requests are welcome. For a bug, include the call you made and the error or response you
+got. For a change, add a test and run the suite above.

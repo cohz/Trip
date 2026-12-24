@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trip"
+dynamic = ["version"]
+description = "Trip.com hotel search and contact lookup through the site's own data services: list, crawl, resume"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["curl_cffi>=0.7"]
+
+[project.scripts]
+trip = "trip.__main__:main"
+
+[tool.setuptools]
+packages = ["trip"]
+
+[tool.setuptools.dynamic]
+version = { attr = "trip.__version__" }
