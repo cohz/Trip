@@ -76,8 +76,9 @@ and `python -m trip --help` list the rest.
    A 400 is an answer, not an error: such a request is never sent again.
 2. **The list is read more than once.** The service re-orders a share of a large list on every request, so
    pages overlap. Seoul, 2,407 hotels reported, came back with 2,241 distinct hotels on one pass, 2,308
-   after two and 2,352 after three. The crawler lists up to `passes` times and stops early once a pass
-   adds nothing.
+   after two and 2,352 after three; a later single pass listed 2,355. How much a pass hides varies from run
+   to run, 2 to 7 percent on those runs. The crawler lists up to `passes` times and stops early once a
+   pass adds nothing.
 3. **Stop at the right page.** A pass ends at the page the service flags as last, or at an empty one, or
    after two pages in a row that add nothing. Remaining pages are requested concurrently, in order.
 4. **Blocks are waited out.** Backoff is exponential, capped, and jittered. After a block the run goes on

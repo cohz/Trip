@@ -37,7 +37,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="write the stored hotels of the given cities to a CSV instead of crawling (all cities when none are given)",
     )
     parser.add_argument("--passes", type=int, default=params.DEFAULT_PASSES, metavar="N",
-                        help="list passes per city; one pass gets about 93%% of a large city, three about 98%% "
+                        help="list passes per city; one pass gets 93 to 98%% of a large city, three about 98%% "
                              "(default: %(default)s)")
     parser.add_argument("--max-pages", type=int, metavar="N", help="pages per pass (default: to the last page)")
     parser.add_argument("--page-size", type=int, metavar="N",
