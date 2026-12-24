@@ -13,7 +13,7 @@ Example::
     import trip
 
     seoul = trip.find_destination("Seoul")
-    for hotel in trip.hotels(seoul, max_pages=2)[:3]:
+    for hotel in trip.hotels(seoul)[:3]:  # the whole list; three of them
         print(hotel.name, trip.contact(hotel))
 """
 

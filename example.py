@@ -1,14 +1,15 @@
-"""Example: list a city's hotels and read a few contacts.
+"""Example: list a city's hotels to the last page, then read a few contacts.
 
 Run::
 
-    python example.py                                   # Seoul, two pages, five contacts
-    python example.py --city Jeju --pages 1 --contacts 3
-    python example.py --city Seoul --csv sample.csv     # keep what was read
+    python example.py                               # Seoul, the whole list, three contacts
+    python example.py --city Jeju --contacts 10     # another city, ten contacts
+    python example.py --contacts 0                  # the list alone
+    python example.py --csv sample.csv              # keep what was read
 
-Nothing about a city is hard-coded: the city id, the page size the service accepts and
-the hotel count all come from the service at run time. For a whole city, with every
-contact and resuming, use ``python -m trip`` instead.
+Nothing is cut at the source: the list is read to its last page, and the slice
+below takes what is shown. For every contact of a city, resumably, use
+``python -m trip`` instead.
 """
 
 from __future__ import annotations
@@ -26,16 +27,14 @@ from trip import params
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--city", default="Seoul", help="city to search for (default: %(default)s)")
-    parser.add_argument("--pages", type=int, default=2, help="list pages to read (default: %(default)s)")
-    parser.add_argument("--contacts", type=int, default=5,
-                        help="contacts to read, 0 for none (default: %(default)s)")
+    parser.add_argument("--contacts", type=int, default=3, metavar="N",
+                        help="contacts to read, counted from the top of the list; 0 for none "
+                             "(default: %(default)s)")
     parser.add_argument("--csv", metavar="FILE", help="write the contacts read to a CSV file")
-    return parser.parse_args(argv)
-
-
-def show_page(page: trip.HotelPage, stream: TextIO) -> None:
-    print(f"  page {page.index}: {len(page.hotels)} hotels, {page.total} reported, "
-          f"page size {page.size}", file=stream)
+    args = parser.parse_args(argv)
+    if args.contacts < 0:
+        parser.error("--contacts must be >= 0")
+    return args
 
 
 def write_csv(path: str, rows: list[dict[str, str]]) -> None:
@@ -46,21 +45,28 @@ def write_csv(path: str, rows: list[dict[str, str]]) -> None:
 
 
 async def run(args: argparse.Namespace, stream: TextIO) -> list[dict[str, str]]:
-    """List, read the contacts, and return one CSV row a contact."""
+    """List the whole city, read ``args.contacts`` of them, and return one CSV row a contact."""
     async with trip.AsyncTripClient() as client:
         city = await client.find_destination(args.city)
         if not city.matched:
             print(f"warning: {args.city!r} was loosely matched to {city.name!r}", file=stream)
         print(f"{city.name}: city id {city.city_id}", file=stream)
 
-        hotels: list[trip.Hotel] = []
-        async for hotel in client.iter_hotels(city, trip.Stay.ahead(params.LEAD_DAYS), max_pages=args.pages,
-                                              on_page=lambda page: show_page(page, stream)):
-            hotels.append(hotel)
-        print(f"{len(hotels)} distinct hotels on {args.pages} page(s)", file=stream)
+        pages: list[trip.HotelPage] = []
+        hotels = [
+            hotel
+            async for hotel in client.iter_hotels(
+                city, trip.Stay.ahead(params.LEAD_DAYS), on_page=pages.append
+            )
+        ]
+        reported = f"{pages[0].total:,}" if pages and pages[0].total is not None else "?"
+        print(f"{len(hotels):,} distinct hotels on {len(pages)} page(s); the service reports {reported}",
+              file=stream)
+        if pages and pages[0].total and len(hotels) < pages[0].total:
+            print("  one pass skips a few percent of a large city; python -m trip lists it again", file=stream)
 
         rows = []
-        for hotel in hotels[: args.contacts]:
+        for hotel in hotels[: args.contacts]:  # the list is whole; this is where it is cut
             contact = await client.contact(hotel)
             phones = "; ".join(contact.phones) if contact else ""
             email = contact.email if contact else ""

@@ -26,9 +26,9 @@ Run that in this folder. No key, no cookie, no config. One dependency (curl_cffi
 import trip
 
 seoul = trip.find_destination("Seoul")
-hotels = trip.hotels(seoul, max_pages=2)            # one pass over two pages, no detail call
-for hotel in hotels[:5]:
-    contact = trip.contact(hotel)                    # opens the property's page once
+hotels = trip.hotels(seoul)                        # every page of the city, no detail call
+for hotel in hotels[:3]:                           # three of them
+    contact = trip.contact(hotel)                  # opens the property's page once
     print(hotel.name, contact.phones, contact.email)
 ```
 
@@ -37,7 +37,8 @@ Or with asyncio, one connection for everything:
 ```python
 async with trip.AsyncTripClient() as client:
     seoul = await client.find_destination("Seoul")
-    async for hotel in client.iter_hotels(seoul, trip.Stay.ahead(14), max_pages=2):
+    hotels = [hotel async for hotel in client.iter_hotels(seoul, trip.Stay.ahead(14))]
+    for hotel in hotels[:3]:
         print(hotel.name, await client.contact(hotel))
 ```
 
@@ -61,11 +62,12 @@ python -m trip Seoul Busan --list-only             # build the lists first
 python -m trip Seoul --passes 6                    # top the list up: more passes, fewer hotels missing
 python -m trip --db trip.db --export seoul.csv     # one stored city as CSV, UTF-8 with BOM
 python -m trip --db trip.db                        # what the store holds and what is still missing
+python example.py --city Seoul --contacts 3        # the whole list of a city and three contacts
 ```
 
 Every run ends with one line per city: hotels listed against the number the service reports (the
-difference is the `gap`), contacts read, how many are pending and how many failed. `python -m trip --help`
-lists the rest. `python search.py ...` is the same command under its earlier name.
+difference is the `gap`), contacts read, how many are pending and how many failed. `python example.py --help`
+and `python -m trip --help` list the rest.
 
 ## How it works
 
